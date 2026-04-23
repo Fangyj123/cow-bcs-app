@@ -1,0 +1,14 @@
+{
+  "build": {
+    "preview-android": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      }
+    },
+    "preview-ios": {
+      "distribution": "internal"
+    },
+    "production": {}
+  }
+}
