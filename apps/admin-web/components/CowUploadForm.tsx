@@ -38,30 +38,56 @@ export function CowUploadForm() {
     setFiles((prev) => ({ ...prev, [viewType]: file }));
   }
 
-  async function uploadOneFile(cowId: string, viewType: ViewKey, file: File, userId: string) {
-    const ext = file.name.split(".").pop() || "jpg";
-    const safeEarTag = earTag.trim().replace(/[^\w-]/g, "_");
-    const filePath = `${safeEarTag}/${viewType}-${Date.now()}.${ext}`;
+  async function uploadOneFile(
+    cowId: string,
+    viewType: ViewKey,
+    file: File,
+    userId: string,
+    currentEarTag: string
+  ) {
+    const safeEarTag = currentEarTag.trim().replace(/[^\w-]/g, "_");
+    const filePath = `${safeEarTag}/${viewType}-${Date.now()}.png`;
+
+    // 先查旧记录，以便后续清理旧存储文件
+    const { data: oldImage } = await supabase
+      .from("cow_images")
+      .select("storage_path")
+      .eq("cow_id", cowId)
+      .eq("view_type", viewType)
+      .maybeSingle();
 
     const { error: uploadError } = await supabase.storage
       .from("cow-images")
       .upload(filePath, file, {
         cacheControl: "3600",
         upsert: true,
+        contentType: "image/png",
       });
 
     if (uploadError) throw uploadError;
 
-    const { error: imageError } = await supabase.from("cow_images").upsert({
-      cow_id: cowId,
-      view_type: viewType,
-      storage_path: filePath,
-      uploaded_by: userId,
-    }, {
-      onConflict: "cow_id,view_type",
-    });
+    const { error: imageError } = await supabase
+      .from("cow_images")
+      .upsert(
+        {
+          cow_id: cowId,
+          view_type: viewType,
+          storage_path: filePath,
+          uploaded_by: userId,
+        },
+        {
+          onConflict: "cow_id,view_type",
+        }
+      );
 
     if (imageError) throw imageError;
+
+    // 清理旧的存储文件
+    if (oldImage?.storage_path && oldImage.storage_path !== filePath) {
+      await supabase.storage
+        .from("cow-images")
+        .remove([oldImage.storage_path]);
+    }
   }
 
   async function handleSubmit() {
@@ -70,17 +96,26 @@ export function CowUploadForm() {
     setMessage("");
 
     try {
-      const requiredViews: ViewKey[] = ["left", "right", "top", "rear_top"];
-      for (const key of requiredViews) {
-        if (!files[key]) {
-          throw new Error(`请上传${viewLabels[key]}图片`);
+      const selectedEntries = (Object.entries(files) as [ViewKey, File | undefined][])
+        .filter(([, file]) => !!file);
+
+      if (!earTag.trim()) {
+        throw new Error("请填写耳标号");
+      }
+
+      if (!selectedEntries.length) {
+        throw new Error("请至少选择一张 png 图片");
+      }
+
+      for (const [, file] of selectedEntries) {
+        if (!file) continue;
+        if (!file.name.toLowerCase().endsWith(".png")) {
+          throw new Error("当前单张上传模式仅支持 png 格式");
         }
       }
 
-      const {
-        data: { user },
-        error: authError,
-      } = await supabase.auth.getUser();
+      const { data, error: authError } = await supabase.auth.getUser();
+      const user = data?.user;
 
       if (authError || !user) throw new Error("请先登录管理员账号");
 
@@ -105,6 +140,17 @@ export function CowUploadForm() {
 
       if (existingCow?.id) {
         cowId = existingCow.id;
+
+        const { error: updateCowError } = await supabase
+          .from("cows")
+          .update({
+            display_name: displayName.trim() || null,
+            breed: breed.trim() || null,
+            is_active: true,
+          })
+          .eq("id", cowId);
+
+        if (updateCowError) throw updateCowError;
       } else {
         const { data: newCow, error: cowError } = await supabase
           .from("cows")
@@ -113,6 +159,7 @@ export function CowUploadForm() {
             display_name: displayName.trim() || null,
             breed: breed.trim() || null,
             created_by: user.id,
+            is_active: true,
           })
           .select("id")
           .single();
@@ -124,10 +171,10 @@ export function CowUploadForm() {
       for (const viewType of ["left", "right", "top", "rear_top"] as ViewKey[]) {
         const file = files[viewType];
         if (!file) continue;
-        await uploadOneFile(cowId!, viewType, file, user.id);
+        await uploadOneFile(cowId!, viewType, file, user.id, earTag);
       }
 
-      setMessage("上传成功，奶牛和四视角图片已写入数据库。");
+      setMessage("保存成功。已支持单张上传、补传和覆盖更新对应视角图片。");
       setEarTag("");
       setDisplayName("");
       setBreed("");
@@ -141,6 +188,12 @@ export function CowUploadForm() {
 
   return (
     <div className="card">
+      <h2 style={{ marginTop: 0 }}>单头奶牛上传 / 视角补传</h2>
+      <p className="muted">
+        该模式支持单头奶牛初次录入，也支持后续只补传某一个或某几个视角。
+        仅支持 png 格式。
+      </p>
+
       <div className="grid grid-2">
         <div>
           <label className="label">耳标号 *</label>
@@ -179,14 +232,16 @@ export function CowUploadForm() {
       <div className="grid grid-2">
         {(["left", "right", "top", "rear_top"] as ViewKey[]).map((key) => (
           <div key={key} className="preview-box">
-            <label className="label">{viewLabels[key]}图片 *</label>
-            <input type="file" accept="image/*" onChange={(e) => onFileChange(key, e)} />
+            <label className="label">{viewLabels[key]}图片</label>
+            <input type="file" accept=".png,image/png" onChange={(e) => onFileChange(key, e)} />
             {previews[key] ? (
               <div style={{ marginTop: 12 }}>
                 <img src={previews[key]} alt={key} />
               </div>
             ) : (
-              <p className="muted" style={{ marginTop: 12 }}>未选择图片</p>
+              <p className="muted" style={{ marginTop: 12 }}>
+                未选择图片
+              </p>
             )}
           </div>
         ))}
@@ -198,7 +253,7 @@ export function CowUploadForm() {
       {error ? <p className="error">{error}</p> : null}
 
       <button className="btn" onClick={handleSubmit} disabled={submitting}>
-        {submitting ? "上传中..." : "保存奶牛并上传四视角图片"}
+        {submitting ? "保存中..." : "保存奶牛并上传 / 补传图片"}
       </button>
     </div>
   );
